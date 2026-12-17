@@ -1,2 +1,1 @@
-# sye-wordstudio-analysis
-2026 Senior Year Experience project working with data from SLU's WORD Studio.
+# 2026 Senior Year Experience: Exploring and Modeling 2023-2026 WORD Studio Data
