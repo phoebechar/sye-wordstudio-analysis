@@ -1,0 +1,884 @@
+---
+title: ""
+# author:
+#   - name: "Phoebe Jones"
+#   - name: "Advisor: Matt Higham"
+# institute: "St. Lawrence University"
+number-sections: true
+# date: "12/01/2026" 
+format:
+   pdf:
+     toc: true
+     embed-resources: true
+     include-in-header:
+         text: |
+           \usepackage{lipsum}
+           \usepackage{setspace}
+           \onehalfspacing
+           \linespread{2}
+     include-before-body: toc_separator.tex
+execute: 
+  warning: false
+---
+
+```{r}
+#| output: FALSE
+#| echo: FALSE
+
+library(tidyverse)
+library(tidytext)
+library(broom)
+library(topicmodels)
+library(fpp3)
+library(fable)
+library(ggeffects)
+library(knitr)
+theme_set(theme_linedraw())
+
+everything <- read_csv("data/fullAppointments.csv")
+f23s24 <- read_csv("data/f23s24Appointments.csv")
+f24s25 <- read_csv("data/f24s25Appointments.csv")
+f25s26 <- read_csv("data/f25s26Appointments.csv")
+full_index <- read_csv("data/fullIndex.csv") |>
+  mutate(season = as_factor(season), 
+         wday = as_factor(wday))
+hours <- read.csv("data/WS_hours.csv") 
+f26 <- read_csv("data/f26.csv")
+
+real_sessions <- everything |> 
+  filter(is.na(cancelled_by) & attended_session == "yes")
+```
+
+\newpage
+
+## Introduction
+
+The WORD Studio is a resource for students on St. Lawrence University’s campus. Students can visit the Studio for help with communication. This includes anything—assignment or otherwise—that fits into the categories making up the WORD acronym: Writing, Oral communication, Reading, and Design. Students are encouraged to come in at any point in their process to work collaboratively on anything from initial brainstorming to a final polish. 
+
+The WORD Studio is staffed entirely by student tutors who operate under a faculty director. The tutors are trained in a semester-long course to support and empower their peers to do their best work. Some professors on campus, particularly those teaching classes in the First-Year Experience department, require their students to make and attend appointments at the WORD Studio for particular assignments. Professors may also offer students extra credit for bringing work from their class to the WORD Studio. 
+
+Like many college writing centers across the country, the WORD Studio is currently facing competition from generative AI, as many students are choosing to turn to AI tools for help rather than on-campus resources. For this project, I was interested in looking at what negative impacts AI usage may have had on the WORD Studio's influence on SLU's students. I was also interested in building a model to predict appointment numbers from past data. 
+
+The data for this project was acquired from Starfish, a scheduling and documentation platform used by St. Lawrence University offices like the WORD Studio. The data contains information about WORD Studio tutoring appointments over 6 semesters: starting in the fall of the 2023-2024 school year and ending in the spring of the 2025-2026 school year.
+
+## Data Exploration
+
+This section is dedicated to the exploration of the data to find overall trends of interest, especially those that will be useful for building an accurate predictive model.
+
+For all the following, cancellations and no-shows have been removed from the data.
+
+I began my exploration by looking at basic measures of interest. I started by comparing the number of appointments for each appointment reason (Writing, Oral Communication, Reading, or Design). Students are required to choose between these categories during the appointment making process. The results are shown in the following table.
+
+```{r}
+#| echo: FALSE
+# table 1
+real_sessions |> 
+  group_by(reason) |> 
+  summarise(n_visits = n()) |> 
+  kable()
+```
+
+This makes sense in context. Students primarily know the WORD Studio as a writing tutoring center, and most appointments reflect that. Many professors in the Performance and Communication department require visits to the WORD Studio for speech practice, giving oral communication a strong hold in second. 
+
+We can determine a bit more about sessions' content by looking at session summaries. After every session, tutors are required to write a summary of what happened. These summaries include why a student came in, what they brought with them, the session's activities, and the student's attitude and plans upon leaving.
+
+First, I explored what the most used words in these session summaries were. I removed the words "word", "studio", and "session" as well as all stop words because, in this context, these words are not meaningful.
+
+```{r}
+#| output: FALSE
+#| echo: FALSE
+
+unnest <- real_sessions |> 
+  filter(!is.na(comment)) |> 
+  mutate(id = row_number()) |>
+  unnest_tokens(output = word, input = comment)
+
+words <- anti_join(unnest, stop_words) |> 
+  filter(word != "word" & word != "studio" & word != "session")
+
+top_words <- words |> 
+  group_by(word) |>
+  summarise(n_uses = n()) |>
+  arrange(desc(n_uses)) |>
+  slice(1:10) 
+```
+
+```{r}
+#| echo: FALSE
+# table 2
+top_words |> kable()
+```
+
+None of these are particularly surprising. "Paper" followed by "speech" is consistent with our results for appointment reason, and the rest of the list is logical. I am glad to see "thesis" on the list as it shows what an important part of writing it is no matter the stage of the process a student is in.
+
+To dig deeper into these summaries, I made use of topic modeling to find themes. Topic modeling is a text analysis method that searches for themes in a set of "documents" by finding words that appear together and forming topics based on the probability of a words' generation by a given topic. The following table shows the 5 most common words for each of the 4 detected topics.
+
+```{r}
+#| output: FALSE
+#| echo: FALSE
+word_counts <- words |> 
+  group_by(id, word) |> 
+  mutate(n_uses = n()) |> 
+  slice(1)
+
+summaries_dtm <- word_counts |> 
+  cast_dtm(id, word, n_uses)
+
+summaries_lda <- 
+  LDA(summaries_dtm, k = 4, control = list(seed = 1234))
+
+summaries_topics <- tidy(summaries_lda, matrix = "beta")
+
+top_terms <- summaries_topics |>
+  group_by(topic) |>
+  slice_max(beta, n = 5) |> 
+  ungroup() |>
+  arrange(topic, -beta) |>
+  mutate(beta = round(beta, digits = 4)) |> 
+  mutate(termBeta = paste(term, beta, sep = " - ")) |> 
+  select(topic, termBeta)
+
+top1 <- top_terms |> filter(topic == 1) |> 
+  rename(topic_one = termBeta) |> 
+  select(topic_one)
+top2 <- top_terms |> filter(topic == 2) |> 
+  rename(topic_two = termBeta) |> 
+  select(topic_two)
+top3 <- top_terms |> filter(topic == 3) |> 
+  rename(topic_three = termBeta) |> 
+  select(topic_three)
+top4 <- top_terms |> filter(topic == 4) |> 
+  rename(topic_four = termBeta) |> 
+  select(topic_four)
+
+top_terms_table <- bind_cols(top1, top2, top3, top4)
+```
+
+```{r}
+#| echo: FALSE
+# table 3
+top_terms_table |> kable() |>
+  kableExtra::column_spec(1:4, border_right = T, border_left = T)
+```
+
+Here, the numbers are known as $\beta$s and represent each word's probability of being generated from a given topic. For example, the probability of the word "speech" being generated by topic one is 0.02 and its probability of being generated by topic two is 0.017. We can see that those probabilities are very close, meaning "speech" has an almost equal probability of being generated by topic one as it does topic two.
+
+There is nothing particularly surprising or interesting about these topics; we can see that most of these summaries contain a lot of the same words, and similar probabilities. "Assignment" is understandably common, as are verbs like "discussed" and "read". Because tutors write these summaries after every session, the summaries seem to be fairly methodical and standardized and the words are hard to split into distinct topics.
+
+To combat the standardization, I decided to look at what the tutees have to say about their sessions. Upon making an appointment at the WORD Studio, students can give their tutors an idea of what they are intending to get out of the session. I went though the same text analysis steps with these descriptions.
+
+```{r}
+#| output: FALSE
+#| echo: FALSE
+unnest_des <- real_sessions |> 
+  filter(!is.na(description)) |>
+  mutate(id = row_number())
+
+words_des <- unnest_des |> 
+  unnest_tokens(output = word, input = description)
+
+words_des <- anti_join(words_des, stop_words) |> 
+  filter(word != "word" & word != "studio" & word != "session")
+
+top_words_des <- words_des |> 
+  group_by(word) |>
+  summarise(n_uses = n()) |>
+  arrange(desc(n_uses)) |>
+  slice(1:10) 
+```
+
+```{r}
+#| echo: FALSE
+# table 4
+top_words_des |> kable()
+```
+
+These are slightly more interesting. Again, we can see writing first, then speaking, followed by many words you would expect. However, what I find interesting is the presence of "final" and "fyp". The fact that finals are such a small portion of the semester but are so present in these descriptions is indicative of the considerable amount of appointments dedicated to them. Similarly, "fyp", or FYE as it is called now, is a class for first semester first-years at SLU. As mentioned, it is very common for professors of these classes to require visits to the WORD Studio at some point. First-years make up around a quarter of students at SLU, but are disproportionately represented in WORD Studio appointments, especially during their time in FYE.
+
+```{r}
+#| output: FALSE
+#| echo: FALSE
+word_counts_des <- words_des |> 
+  group_by(id, word) |> 
+  mutate(n = n()) |> slice(1)
+
+descriptions_dtm <- word_counts_des |> 
+  cast_dtm(id, word, n)
+
+descriptions_lda <- 
+  LDA(descriptions_dtm, k = 4, control = list(seed = 1234))
+
+descriptions_topics <- 
+  tidy(descriptions_lda, matrix = "beta")
+
+top_terms_des <- descriptions_topics |>
+  group_by(topic) |>
+  slice_max(beta, n = 5) |> 
+  ungroup() |>
+  arrange(topic, -beta) |>
+  mutate(beta = round(beta, digits = 4)) |> 
+  mutate(termBeta = paste(term, beta, sep = " - ")) |> 
+  select(topic, termBeta)
+
+top1_des <- top_terms_des |> filter(topic == 1) |> 
+  rename(topic_one = termBeta) |> 
+  select(topic_one)
+top2_des <- top_terms_des |> filter(topic == 2) |> 
+  rename(topic_two = termBeta) |> 
+  select(topic_two)
+top3_des <- top_terms_des |> filter(topic == 3) |> 
+  rename(topic_three = termBeta) |> 
+  select(topic_three)
+top4_des <- top_terms_des |> filter(topic == 4) |> 
+  rename(topic_four = termBeta) |> 
+  select(topic_four)
+
+top_terms_des_table <- 
+  bind_cols(top1_des, top2_des, top3_des, top4_des)
+```
+
+```{r}
+#| echo: FALSE
+# table 5
+top_terms_des_table |> kable() |>
+  kableExtra::column_spec(1:4, border_right = T, border_left = T)
+```
+
+Again, this topic modeling is more interesting than when done with session summaries. We can more clearly see here some typical types of appointments in the Studio. Topic 1 is students in FYP/FYE bringing in papers, topic 2 is students coming into practice speeches or presentations, topic 3 is students in FYS bringing in their research papers (FYS is more research-based than FYP/FYE) and topic 4 is students typically in the end stages of their writing looking to polish their citations and grammar before turning in their papers.
+
+Transitioning from the qualitative data to the quantitative data, I then looked at the appointment numbers for each semester in the data.
+
+```{r}
+#| echo: FALSE
+nums <- real_sessions |> group_by(sem) |> 
+  mutate(n_visits = n()) |> 
+  slice(1) |> 
+  ungroup() |> 
+  arrange(ac_year, sem) |> 
+  select(sem, n_visits, ac_year)
+
+# table 6
+nums |> select(!ac_year) |> kable()
+```
+
+This data shows some useful insights: fall semesters are typically busier than springs, and overall, appointment numbers have been decreasing over the past years. This is what we would expect based on the increasing competition with AI.
+
+However, even with this trend, the drop to the Spring of 2026 is extreme. But, appointment numbers can be influenced by factors other than pure utilization. Because the studio is staffed by students, tutor numbers fluctuate by semester as tutors graduate or study abroad. If the Studio has fewer tutors, there are fewer appointments available and appointment numbers can be expected to decline. I suspected this to be the case in 2026, so I checked the numbers.
+
+```{r}
+#| echo: FALSE
+tutors <- real_sessions |> 
+  filter(!(sem == "s24" & month(date) == 5)) |> 
+  group_by(sem) |> 
+  mutate(n_tutors = n_distinct(provider_id)) |> 
+  slice(1) |> ungroup() |> 
+  arrange(ac_year, sem) |> 
+  select(sem, n_tutors)
+
+#table 7
+tutors |> kable()
+```
+
+**Note:** In the spring of 2024, tutors in the training class were brought in to tutor during finals week only. They have been excluded from the count as they were not officially staff members and only tutored one or two sessions each.
+
+Based on these counts we can see that, first of all, the downward trend in appointment numbers is mirrored by a decrease in the number of tutors. And, as I suspected, in the Spring of 2026, there were only 7 active tutors—significantly less than other semesters. Knowing this, I was interested in getting a more normalized measure of appointment rates. I decided to look at the average number of appointments per tutor for each semester.
+
+```{r}
+#| echo: FALSE
+# table 8
+left_join(nums, tutors) |> 
+  group_by(sem) |>
+  mutate(n_visits_tutor = 
+           round(n_visits/n_tutors, 1)) |>
+  slice(1) |> ungroup() |> 
+  arrange(ac_year, sem) |> 
+  select(sem, n_visits_tutor) |>
+  kable()
+```
+
+This measure tells a slightly different story. There is no longer an obvious downward trend. We can see that as there are fewer tutors, even with fewer appointments, average appointments per tutor are stable. In fact, in Spring 2026 we can see a higher number, which makes sense when we consider that there were about half as many tutors as usual.
+
+To further remove extraneous impacts and focus on the Studio's pure utilization, I used past staffed hours to calculate the number of appointments per total staffed hours each semester. This represents what proportion of available sessions were taken advantage of by students.
+
+```{r}
+#| echo: FALSE
+# table 9
+left_join(nums, hours) |> 
+  group_by(sem) |>
+  mutate(n_visits_hour = 
+           round(n_visits/(normal_week*14 + finals_week),
+                 3)) |> 
+  slice(1) |> ungroup() |> 
+  arrange(ac_year, sem) |> 
+  select(sem, n_visits_hour) |>
+  kable()
+```
+
+These utilization numbers continue to tell a more positive story than pure appointment numbers. Although we can see that utilization is not improving, there is no clear downward trend.
+
+To visualize utilization on an even smaller scale, I created a heat map of the utilization for the fall 2025 semester. It shows the utilization of each day of each week in the semester, with closures colored grey and max utilization marked with a star.
+
+```{r}
+#| echo: FALSE
+weeksf25 <- full_index |> 
+  filter(sem == "f25") |> 
+  group_by(week) |> 
+  slice(1) |> 
+  ungroup() |> 
+  mutate(week_sem = 1:n()) |> 
+  select(week, week_sem)
+
+f25 <- full_index |> 
+  filter(sem == "f25") |> 
+  mutate(util = n_appointments/hours_day) |> 
+  mutate(wday = fct_relevel(wday, 
+                            c("Mon", "Tue", "Wed", "Thu", "Fri", "Sun"))) |> 
+  select(week, wday, util)
+
+f25 <- left_join(f25, weeksf25) |> 
+  select(week_sem, wday, util) |> 
+  add_row(week_sem = 7, wday = "Thu", util = NA) |>
+  add_row(week_sem = 7, wday = "Fri", util = NA) |>
+  add_row(week_sem = 7, wday = "Sun", util = NA) |>
+  add_row(week_sem = 12, wday = "Sun", util = NA) |>
+  add_row(week_sem = 14, wday = "Fri", util = NA) |> 
+  mutate(wday = fct_relevel(wday, c("Mon", "Tue", "Wed", "Thu", "Fri", "Sun")))
+
+max <- f25 |> filter(util >= 1)
+```
+
+```{r}
+#| echo: FALSE
+# plot 1 (heatmap)
+ggplot(f25, aes(x = wday, y = week_sem)) +
+  geom_tile(aes(fill = util)) +
+  scale_fill_viridis_c(option = "rocket", direction = -1, na.value = "grey60") +
+  scale_y_reverse() +
+  theme_minimal() +
+  geom_point(data = max, color = "white", shape = 8) +
+  labs(x = "Weekday",
+       y = "Week of Semester")
+```
+
+**Note:** In particular busy times of the semester, tutors *occasionally* pick up an extra shift to help a scrambling student. Because of this, there are some times with utilization over 1, as the number of appointments is higher than the number of hours on the schedule.
+
+The graph shows what I would expect. It is rare to see a single day in a week have high utilization without the days around it showing similar popularity. Sunday has 3 days that reached full utilization with the other two occurrences being on Thursday and Friday. This seems to indicate that the end of the week is more popular.
+
+Moving back to pure numbers as opposed to utilization, I was interested in searching for trends over semesters. Because most appointments are students looking for help with class assignments, appointment numbers vary significantly over the semester. To examine this, each day has been given an index from 1-81 (how many days the WORD Studio is typically open over the semester) that identifies which day of the semester it is. The graph shows appointment numbers over each semester and allows for comparison of academic years as well as seasons.
+
+```{r}
+#| echo: FALSE
+# plot 2 (line plots for daily_sem)
+ggplot(full_index, aes(x = daily_sem, y = n_appointments)) +
+  geom_line(aes(color = season)) +
+  facet_grid(rows = vars(season), cols = vars(ac_year)) +
+  scale_color_viridis_d(option = "turbo") +
+  labs(x = "Day Index",
+       y = "Number of Appointments",
+       color = "Season") +
+  theme(legend.position = "none")
+```
+
+Overall trends appear more clearly in spring semesters than fall semesters. In the spring, appointments steadily increase in number. The falls also seem to have a slight increase across the semester, but appointment numbers are much steadier. This is most likely a result of First-Year Experience courses in the fall most often requiring WORD Studio visits than First-Year Seminar classes in the spring.
+
+Because of the chaotic spikes in the graph and because many professors break the semester up into weeks for assignment purposes, I moved to a weekly index, where each week was given an index between 1-15 (how many weeks the WORD Studio is typically open over the semester).
+
+```{r}
+#| echo: FALSE
+weeks <- full_index |> 
+  group_by(sem, week) |> 
+  mutate(n_appointments = sum(n_appointments)) |>
+  slice(1) |> 
+  ungroup() |>
+  arrange(week) |> 
+  group_by(sem) |>
+  mutate(week_norm = 1:n()) |> 
+  mutate(sem = as_factor(sem), 
+         sem = fct_relevel(sem, c("f23", "s24", 
+                                  "f24", "s25", 
+                                  "f25", "s26")), 
+         season = as_factor(season), 
+         wday = as_factor(wday))
+
+# plot 3 (line plot for week)
+ggplot(weeks, aes(x = week_norm, y = n_appointments)) +
+  geom_line(aes(color = ac_year)) +
+  facet_wrap(~season) +
+  scale_color_viridis_d(option = "plasma") +
+  labs(x = "Week Index",
+       y = "Number of Appointments",
+       color = "Academic Year")
+```
+
+This graph shows us similar trends to the daily graph; springs have clearer overall trends and falls generally have higher numbers. We can also see that spikes seem to occur at similar points for semesters of the same season. All springs seem to reach an initial spike at week 2 and then dip before spiking again around week 6. Falls do not have this initial rise and dip, instead rising steadily to a peak near week 6 before dropping, most likely due to midsemester break.
+
+In addition to seeing changes over time, I was interested in using a model to describe appointment numbers, specifically for the fall of 2026. To do this, I worked with a Poisson model. The model was designed to use a day's semester index, the season of the semester and the day of the week to predict the number of appointments. I also included a squared term of the semester index to account for ending behavior that did not match a poisson on its own. Interaction terms between semester index and season and the squared semester index and season were also included. This is an attempt to account for the differences in trends I noted in the original graphs.
+
+```{r}
+#| echo: FALSE
+mod_poisson <- 
+  glm(n_appointments ~ daily_sem + 
+        I(daily_sem^2) + I(daily_sem^2)*season + 
+        wday + season + daily_sem*season, 
+      full_index, family = poisson)
+
+appoint_preds <- 
+  ggpredict(mod_poisson, 
+            terms = c("daily_sem", "wday", "season")) |>
+  as.data.frame(terms_to_colnames = TRUE) |>
+  as_tibble()
+
+# plot 4 (poisson model)
+ggplot(data = appoint_preds, aes(x = daily_sem, y = predicted)) +
+  geom_line(aes(color = wday)) +
+  facet_wrap(~season) +
+  scale_color_viridis_d(option = "C") +
+  geom_jitter(data = full_index, aes(color = wday, y = n_appointments), width = 0, height = 0.04, alpha = 0.5) +
+  labs(x = "Daily Index",
+       y = "Number of Appointments")
+```
+
+Plotting this model makes the difference in trend between fall and spring very clear. Springs' steady growth to a peak during finals week contrasts with an earlier peak and a much vaguer overall trend for fall. During a week, we can see that Monday's tend to be more popular and Friday and Sunday less popular, with the other days clumped in the middle.
+
+## Time Series Model
+
+```{r}
+#| echo: FALSE
+full_index_ts <- full_index |> 
+  as_tsibble(index = daily_all) |> 
+  mutate(season = as_factor(season), wday = as_factor(wday))
+```
+
+To work towards my goal of developing a predictive model, I moved to time series analysis. The following three models are built using a Seasonal ARIMA structure. They account for seasonal and overall trends and utilize auto-regressive and moving average components.
+
+As negative appointment numbers aren't possible, my first model predicts the log of number of appointments rather than number of appointments directly. To avoid any potential issues caused from zeros in the past data, the index in this case is the weekly index ranging from 0-15 because there are no weeks in the data with a total of zero appointments.
+
+In this case, analysis showed the best design for the log model to be one with 0s for the moving average coefficients. This means that it does not include the usual moving average component, so the result will be equivalent to an auto regressive model with a seasonal component. The following table shows the coefficients and intercept for this model.
+
+```{r}
+weeks_ts <- weeks |>
+  ungroup() |>
+  arrange(date) |>
+  mutate(week_all = 1:n()) |>
+  as_tsibble(index = week_all)
+```
+
+```{r}
+# model definition for log model
+ time_series_logweek <- weeks_ts |>
+  model(ARIMA(log(n_appointments) ~ season +
+                pdq(1, 0, 0) + PDQ(1, 0, 0, period = 15)))
+```
+
+```{r}
+#| echo: FALSE
+# table 10 (log model coefficients)
+tidy(time_series_logweek) |> 
+  select(term, estimate) |> kable()
+```
+
+With these coefficients, we can write the model out in the following manner. The regression element is kept separate from the time series element, connected through the regression's errors \eta. The left side of the time series equation represents the auto regression part of the model and the right would usually containing the moving average aspect, which is absent here. We can see the period of 15 appear as an exponent in the equation.
+
+$$
+\begin{aligned} 
+&\log(y_t) = 3.24 - 0.16Spring + \eta_t \\
+&(1-0.35B)(1-0.49B^{15})\eta_t=1.03 +\epsilon_t
+\end{aligned}
+$$
+The time series coefficients are difficult to interpret, but we can see that, in the regression equation, the model has successfully captured springs being less busy than falls. We can also interpret the overall equation and see that the model will not converge to 0; it will converge to around 22.
+
+Using this model for prediction, we forecast out 12 weeks in the future, representing the first 12 of the next semester, which would be fall 2026. The following graph shows these predictions.
+
+```{r}
+#| echo: FALSE
+future_log <- tsibble::new_data(weeks_ts, 12) |> 
+  mutate(season = factor("fall", levels = 
+                           levels(full_index_ts$season)))
+
+f26_forecast3 <- 
+  forecast(time_series_logweek, future_log)
+
+f26_forecast3_plot <- 
+  hilo(forecast(time_series_logweek, future_log)) |>
+  separate('80%', into = 
+             c("eight_low", "eight_high"), sep = " ") |>
+  separate('95%', into = 
+             c("nine_low", "nine_high"), sep = " ") |>
+  separate(eight_high, into = 
+             c("eight_high", "trash"), sep = "]") |>
+  separate(nine_high, into = 
+             c("nine_high", "trash"), sep = "]") |> 
+  mutate(eight_low = parse_number(eight_low), 
+         nine_low = parse_number(nine_low),
+         eight_high = parse_number(eight_high),
+         nine_high = parse_number(nine_high))
+
+# plot 5 (log forecast, no f26)
+ggplot(f26_forecast3_plot, aes(x = week_all, y = .mean)) +
+  geom_ribbon(aes(ymax = nine_high, ymin = nine_low), 
+              fill = "blue", alpha = 0.2) +
+  geom_ribbon(aes(ymax = eight_high, ymin = eight_low), 
+              fill = "blue", alpha = 0.3) +
+  geom_line(color = "darkblue") +
+  geom_line(data = weeks_ts, aes(y = n_appointments))+
+  labs(x = "Week Index",
+       y = "Number of Appointments")
+```
+
+We can see how the predicted appointment numbers follow common trends from previous semesters for its peaks and dips. It starts from a higher baseline than spring of 2026, which makes sense considering what we saw with fall numbers compared to spring. We can also see that, because we are only forecasting out 12 weeks, the spike we usually see associated with finals week is not included in the time frame.
+
+Because the model is predicting for fall 2026, we can use the actual appointment numbers from this semester to assess our model's accuracy. The following plot includes actual appointment numbers as a pink line.
+
+```{r}
+#| echo: FALSE
+
+f26_week <- f26 |> 
+  group_by(week) |> 
+  mutate(n_appointments = sum(n_appointments)) |>
+  slice(1) |>
+  ungroup() |>
+  arrange(date) |>
+  mutate(week_all = (1:n()) + 90) |>
+  filter(week_all <= 102)
+
+# plot 6 (log forecast, with f26)
+ggplot(f26_forecast3_plot, aes(x = week_all, y = .mean)) +
+  geom_ribbon(aes(ymax = nine_high, ymin = nine_low), 
+              fill = "blue", alpha = 0.2) +
+  geom_ribbon(aes(ymax = eight_high, ymin = eight_low), 
+              fill = "blue", alpha = 0.3) +
+  geom_line(color = "darkblue") +
+  geom_line(data = f26_week, aes(y = n_appointments), 
+            color = "magenta") +
+  geom_line(data = weeks_ts, aes(y = n_appointments)) +
+  labs(x = "Week Index",
+       y = "Number of Appointments")
+```
+
+The predictions by the model seem to be accurate. The peaks and dips in actual numbers are slightly ahead of our model, but they match the overall pattern. The actual numbers fall almost completely within the 80% confidence band of the predictions, which shows accuracy. We can also calculate the RMSE and MAE.
+
+```{r}
+#| echo: FALSE
+# table 11 (log ts accuracy)
+f26_forecast3 |> 
+  accuracy(f26_week |> 
+             as_tsibble(index = week_all)) |> 
+  select(RMSE, MAE) |> 
+  kable()
+```
+
+Remembering that this model is predicting weekly appointment numbers (the log is undone automatically), the MAE tells us that, on average, the actual appointment numbers are about 8 appointments away from the model's predictions. The RMSE is noticably higher than this, which shows that there are some predictions that are considerably off. One contributor to this is our actual appointments dropping significantly for the second week when our model predicted an increase, putting the line representing the actual numbers outside the 80% confidence band.
+
+The next few models all similarly rely on a seasonal ARIMA design, this time including both the auto regressive and moving average components.
+
+The next model predicts daily appointments rather than weekly and does not use a log transformation. It uses weekday and season as predictors and relies on a 6 day period, representing a week for the WORD Studio. This is meant to capture patterns over a week with the seasonal aspect, changes over the long-term using the full data daily index, and differences between days of the week and seasons with the indicator variables.
+
+```{r}
+# model definition for week season
+time_series_week <- full_index_ts |> 
+  model(ARIMA(n_appointments ~ wday + season + 
+                pdq(3, 0, 2) + PDQ(0, 1, 1, period = 6)))
+```
+
+```{r}
+#| echo: FALSE
+# table 12 (ts week coefficients)
+tidy(time_series_week) |> 
+  select(term, estimate) |> kable()
+```
+
+With these coefficients, we can write the model out in the following manner. This time including both the moving average element and the seasonal differencing.
+
+$$
+\begin{aligned}
+&y_t=-2.79Fri-1.42Sun+1.72Mon+0.08Tue+0.05Wed-0.63Spring +\eta_t,\\
+&(1-1.98B+1.28B^2-0.23B^3)(1-B^6)\eta_t=(1-1.51B+0.66B^2)(1-0.94B^{6})\epsilon_t
+\end{aligned}
+$$
+
+From the indicator variable coefficient, we can confirm that the model has captured the fact that spring semesters have lower appointment rates. For this model, a given day of the week will have an estimated 0.70 fewer appointments if it is in the spring instead of the fall. We can also confirm that the model has identified Mondays as the most popular day of the week, as its coefficient is the highest.
+
+Using this model for prediction, we can forecast out 67 days, representing the first 67 days of the next semester, which would be Fall 2026.
+
+```{r}
+#| echo: FALSE
+future <- tsibble::new_data(full_index_ts, 67) |>
+  mutate(
+    remain = daily_all - 486,
+    season = factor("fall", levels = levels(full_index_ts$season)),
+    wday = factor(c("Tue","Wed","Thu","Fri","Sun","Mon")[((remain - 1) %% 6) + 1],
+                    levels = levels(full_index_ts$wday))
+)
+```
+
+```{r}
+#| echo: FALSE
+f26_forecast1 <- 
+  forecast(time_series_week, future)
+f26_forecast1_plot <- 
+  hilo(forecast(time_series_week, future)) |>
+  separate('80%', into = 
+             c("eight_low", "eight_high"), sep = " ") |>
+  separate('95%', into = 
+             c("nine_low", "nine_high"), sep = " ") |>
+  separate(eight_high, into = 
+             c("eight_high", "trash"), sep = "]") |>
+  separate(nine_high, into = 
+             c("nine_high", "trash"), sep = "]") |> 
+  mutate(eight_low = parse_number(eight_low), 
+         nine_low = parse_number(nine_low),
+         eight_high = parse_number(eight_high),
+         nine_high = parse_number(nine_high))
+
+# plot 7 (ts week forecast, no f2)
+ggplot(f26_forecast1_plot, aes(x = daily_all, y = .mean)) +
+  geom_ribbon(aes(ymax = nine_high, ymin = nine_low), 
+              fill = "blue", alpha = 0.2) +
+  geom_ribbon(aes(ymax = eight_high, ymin = eight_low), 
+              fill = "blue", alpha = 0.3) +
+  geom_line(color = "darkblue") +
+  geom_line(data = full_index, aes(y = n_appointments)) +
+  labs(x = "Day Index",
+       y = "Number of Appointments")
+```
+
+We can see that the model clearly locks onto a weekly pattern and, more subtly, we can see some variation in the levels as the semester progresses. Because the Fall 2026 semester is currently underway, we can use presently collected data to assess our model's accuracy.
+
+```{r}
+#| echo: FALSE
+# plot 8 (ts week forecast, with f26)
+ggplot(f26_forecast1_plot, aes(x = daily_all, y = .mean)) +
+  geom_ribbon(aes(ymax = nine_high, ymin = nine_low), 
+              fill = "blue", alpha = 0.2) +
+  geom_ribbon(aes(ymax = eight_high, ymin = eight_low), 
+              fill = "blue", alpha = 0.3) +
+  geom_line(color = "darkblue") +
+  geom_line(data = f26, aes(y = n_appointments), 
+            color = "magenta") +
+  geom_line(data = full_index, aes(y = n_appointments)) +
+  labs(x = "Day Index",
+       y = "Number of Appointments")
+```
+
+Based on the actual appointment numbers, we can see that the model's incredibly stable pattern is reducing its accuracy. However, all of the appointment numbers fall inside the 95% confidence band and most fall inside the 80% band.
+
+```{r}
+#| echo: FALSE
+# table 13 (ts week accuracy)
+f26_forecast1 |> 
+  accuracy(f26 |> 
+             as_tsibble(index = daily_all)) |> 
+  select(RMSE, MAE) |> 
+  kable()
+```
+
+On average, our predictions seem to be around 2.8 appointments off from the actual appointment numbers. The RMSE is 3.4, showing that there were some days when our model's predictions were decently more than 2.8 off that are pulling up our RMSE.
+
+Moving to a version of the model set up the same way, but with a period of 81 (number of days in a semester) so we can look at patterns over a semester.
+
+```{r}
+# model definition for semester season
+time_series_sem <- full_index_ts |> 
+  model(ARIMA(n_appointments ~ wday + season + 
+                pdq(3, 0, 2) + PDQ(0, 0, 1, period = 81)))
+```
+
+```{r}
+#| echo: FALSE
+# table 14 (ts sem coefficients)
+tidy(time_series_sem) |> 
+  select(term, estimate) |> kable()
+```
+
+Using these coefficients to write the model out, we get the following:
+
+$$
+\begin{aligned}
+&y_t=6.2-2.64Fri-1.12Sun+1.66Mon+0.12Tue+0.3Wed-0.98Spring+\eta_t,\\
+&(1+0.28B+0.26B^2-0.53B^3)\eta_t=(1+0.76B+0.75B^2)(1+0.06B^{81})\epsilon_t
+\end{aligned}
+$$
+
+From our coefficients we can see that this version of the model has captured the same trends as the last. It similarly shows Monday as the most popular day and spring as less popular than fall. We can see differences in the terms for the time series model, which, although very difficult to interpret, confirm that our model has changed.
+
+We can also use this model for prediction, forecasting out the same 67 days.
+
+```{r}
+#| echo: FALSE
+future_sem <- tsibble::new_data(full_index_ts, 67) |>
+  mutate(
+    remain = daily_all - 486,
+    season = factor("fall", levels = levels(full_index_ts$season)),
+    wday = factor(c("Tue","Wed","Thu","Fri","Sun","Mon")[((remain - 1) %% 6) + 1],
+                    levels = levels(full_index_ts$wday))
+)
+```
+
+```{r}
+#| echo: FALSE
+f26_forecast2 <- 
+  forecast(time_series_sem, future_sem)
+f26_forecast2_plot <- 
+  hilo(forecast(time_series_sem, future_sem)) |>
+  separate('80%', into = 
+             c("eight_low", "eight_high"), sep = " ") |>
+  separate('95%', into = 
+             c("nine_low", "nine_high"), sep = " ") |>
+  separate(eight_high, into = 
+             c("eight_high", "trash"), sep = "]") |>
+  separate(nine_high, into = 
+             c("nine_high", "trash"), sep = "]") |> 
+  mutate(eight_low = parse_number(eight_low), 
+         nine_low = parse_number(nine_low),
+         eight_high = parse_number(eight_high),
+         nine_high = parse_number(nine_high))
+
+# plot 9 (ts sem forecasts, no f26)
+ggplot(f26_forecast2_plot, aes(x = daily_all, y = .mean)) +
+  geom_ribbon(aes(ymax = nine_high, ymin = nine_low), 
+              fill = "blue", alpha = 0.2) +
+  geom_ribbon(aes(ymax = eight_high, ymin = eight_low), 
+              fill = "blue", alpha = 0.3) +
+  geom_line(color = "darkblue") +
+  geom_line(data = full_index, aes(y = n_appointments))+
+  labs(x = "Day Index",
+       y = "Number of Appointments")
+```
+
+The differences between the plots are fairly subtle; we can see the same clear and repeating pattern over the week based on the day, but in comparing the plots, we can see that these forecasts have more variation across the semester. The peaks for each week differ more noticeably than with the first forecasts.
+
+We can again use the current semester's data to assess accuracy.
+
+```{r}
+#| echo: FALSE
+# plot 10 (ts sem forecast, with f26)
+ggplot(f26_forecast2_plot, aes(x = daily_all, y = .mean)) +
+  geom_ribbon(aes(ymax = nine_high, ymin = nine_low), 
+              fill = "blue", alpha = 0.2) +
+  geom_ribbon(aes(ymax = eight_high, ymin = eight_low), 
+              fill = "blue", alpha = 0.3) +
+  geom_line(color = "darkblue") +
+  geom_line(data = f26, aes(y = n_appointments), 
+            color = "magenta") +
+  geom_line(data = full_index, aes(y = n_appointments))+
+  labs(x = "Day Index",
+       y = "Number of Appointments")
+```
+
+Again, we can see the stable pattern is reducing the accuracy of the model, but still no appointment numbers lie outside of the confidence intervals.
+
+```{r}
+#| echo: FALSE
+# table 15 (ts sem accuracy)
+f26_forecast2 |> 
+  accuracy(f26 |> 
+             as_tsibble(index = daily_all)) |> 
+  select(RMSE, MAE) |> 
+  kable()
+```
+
+Overall, our accuracy seems to be similar to our accuracy for our first model (about 3 appointments off on average with an RMSE of 3.6), but they are slightly higher.
+
+## Conclusion
+
+After exploration, we can see that, while appointment numbers are on the decline, normalized measures of engagement show the WORD Studio's engagement with SLU's campus as remaining relatively stable. However, I do notice that the fluctuations in appointment numbers over the last six semesters makes developing a predictive model more difficult. Although our models did recognize certain trends, appointment numbers stayed close to an average. Despite this, the models were able to predict within, a small margin of error, the number of appointments on a given day in the fall 2026 semester. In the future, it would be valuable to separate appointments by course in order to examine possible differences in trends between FYE courses and non FYE courses as well as to look closely at session content over time. Examining the reasons students are mostly likely to seek out the WORD Studio is integral to remaining relevant as students become more likely to look to AI for help.
+
+## Appendix: acf, pacf, and residual plots
+
+For Model 1: log model predicting weekly appointments with semester as the season.
+
+```{r}
+aug_logweek <- time_series_logweek |>
+  augment()
+
+hist_logweek <- aug_logweek |>
+  ggplot(aes(x = .innov)) +
+  geom_histogram() 
+
+acf_logweek <- aug_logweek |>
+  ACF(.innov) |>
+  autoplot()
+
+pacf_logweek <- aug_logweek |>
+  PACF(.innov) |>
+  autoplot()
+
+cowplot::plot_grid(hist_logweek, 
+                   acf_logweek, pacf_logweek,
+                   ncol = 3)
+```
+
+The histogram of residuals is somewhat negatively skewed, but this is to be expected when using a log transformation on a response variable that was not positively skewed to begin with. We will move forward with this slight violation.
+
+The ACF and PACF plots do show a moderate sinusoidal pattern, but due to time constraints and the fact that this model's parameters were auto-generated, we will also move forward with these violations. However, neither plot has residuals outside of the bands.
+
+For Model 2: predicting daily appointments with week as the season
+
+```{r}
+aug_week <- time_series_week |>
+  augment()
+
+hist_week <- aug_week |>
+  ggplot(aes(x = .innov)) +
+  geom_histogram() +
+  labs(title = "Histogram of residuals")
+
+acf_week <- aug_week |>
+  ACF(.innov) |>
+  autoplot() +
+  labs(title = "Residuals")
+
+pacf_week <- aug_week |>
+  PACF(.innov) |>
+  autoplot() +
+  labs(title = "Residuals")
+
+cowplot::plot_grid(hist_week, 
+                   acf_week, pacf_week,
+                   ncol = 3)
+
+```
+
+The histogram of residuals is normally distributed.
+
+The ACF and PACF plots show no odd trends or bars outside of the bands. The variance is not completely constant, but it is sufficient to fulfill the condition.
+
+For Model 3: predicting daily appointments with semester as the season
+
+```{r}
+aug_sem <- time_series_sem |>
+  augment()
+
+hist_sem <- aug_sem |>
+  ggplot(aes(x = .innov)) +
+  geom_histogram() +
+  labs(title = "Histogram of residuals")
+
+acf_sem <- aug_sem |>
+  ACF(.innov) |>
+  autoplot() +
+  labs(title = "Residuals")
+
+pacf_sem <- aug_sem |>
+  PACF(.innov) |>
+  autoplot() +
+  labs(title = "Residuals")
+
+cowplot::plot_grid(hist_sem, 
+                   acf_sem, pacf_sem,
+                   ncol = 3)
+```
+
+The histogram of residuals has a very slight positive skew, but is normally distributed overall.
+
+The ACF plot shows only a slight pattern. The variance is relatively constant, although the values towards the end tend to be positive. Most likely, the abnormally low appointment numbers for the spring 2026 semester are causing this. There is only one bar outside the band, at least 95% fall inside.
+
+The PACF plot shows a clearer sinusoidal pattern and again seems to be thrown off by the abnormal numbers in spring of 2026. For the purposes of this project, we moved forward with this model, but its possible adding a seasonal differencing term could remedy some of the issues I noticed.
+
+## Appendix: All R Code 
+```{r} 
+#| label: appendix 
+#| ref.label: !expr all_labels() 
+#| echo: true 
+#| eval: false 
+```
